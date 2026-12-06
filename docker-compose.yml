@@ -1,0 +1,16 @@
+# Example compose file for Photofin. Adjust IMMICH_URL and the port.
+services:
+  photofin:
+    image: ghcr.io/blue-snoopy/photofin:latest
+    container_name: photofin
+    restart: unless-stopped
+    ports:
+      - "8099:8099"
+    environment:
+      # How Photofin reaches Immich (server side). Same Docker network: http://immich_server:2283
+      IMMICH_URL: http://immich.local:2283
+      # Optional: the Immich address your browser uses, for "Open in Immich" links.
+      # IMMICH_PUBLIC_URL: https://photos.example.com
+      TZ: Etc/UTC
+    volumes:
+      - ./config:/config
