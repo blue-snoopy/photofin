@@ -8,9 +8,9 @@ Photofin is a web front end for [Immich](https://immich.app). It shows your phot
 
 ![Home](docs/home.png)
 
-| Places | Journey | Viewer |
+| Places | Journey | Landmark |
 |---|---|---|
-| ![Places](docs/places.png) | ![Journey](docs/journey.png) | ![Place](docs/place.png) |
+| ![Places](docs/places.png) | ![Journey](docs/journey.png) | ![Landmark](docs/place.png) |
 
 ## Features
 
