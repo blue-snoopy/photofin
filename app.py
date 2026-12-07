@@ -24,16 +24,19 @@ from fastapi import APIRouter, FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 DATA = os.environ.get("PHOTOFIN_DATA", "/config")
-IMMICH_URL = os.environ.get("IMMICH_URL", "").rstrip("/")
-IMMICH_PUBLIC_URL = os.environ.get("IMMICH_PUBLIC_URL", IMMICH_URL).rstrip("/")
 _base = os.environ.get("PHOTOFIN_URL_BASE", "").strip("/")
 URL_BASE = f"/{_base}" if _base else ""
-SESSION_DAYS = int(os.environ.get("PHOTOFIN_SESSION_DAYS", "30"))
-VERIFY_TLS = os.environ.get("IMMICH_VERIFY_TLS", "true").lower() not in ("0", "false", "no")
 COOKIE = "photofin_session"
+
+# Runtime settings. Each comes from its environment variable if that is set
+# (and is then locked in the Settings page), else from the settings table,
+# else the default. apply_settings() (re)assigns these module globals.
+IMMICH_URL = IMMICH_PUBLIC_URL = ""
+VERIFY_TLS = True
+SESSION_DAYS = 30
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 # ---------------------------------------------------------------- sessions
@@ -56,6 +59,15 @@ def init_db():
                 user_id TEXT, name TEXT, email TEXT,
                 created REAL NOT NULL, last_seen REAL NOT NULL)"""
         )
+        cols = {row[1] for row in con.execute("PRAGMA table_info(sessions)")}
+        if "is_admin" not in cols:
+            con.execute("ALTER TABLE sessions ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
+        con.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.execute("CREATE TABLE IF NOT EXISTS prefs (owner TEXT PRIMARY KEY, value TEXT NOT NULL)")
+
+
+def purge_sessions():
+    with _db_lock, db() as con:
         con.execute("DELETE FROM sessions WHERE last_seen < ?", (time.time() - SESSION_DAYS * 86400,))
 
 
@@ -68,10 +80,17 @@ def new_session(kind, secret, user):
     now = time.time()
     with _db_lock, db() as con:
         con.execute(
-            "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?)",
-            (_hash(tok), kind, secret, user.get("id"), user.get("name"), user.get("email"), now, now),
+            "INSERT INTO sessions (id, kind, secret, user_id, name, email, created, last_seen, is_admin)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (_hash(tok), kind, secret, user.get("id"), user.get("name"), user.get("email"), now, now,
+             1 if user.get("isAdmin") else 0),
         )
     return tok
+
+
+def drop_all_sessions():
+    with _db_lock, db() as con:
+        con.execute("DELETE FROM sessions")
 
 
 def get_session(request: Request):
@@ -100,6 +119,165 @@ def auth_headers(sess):
     if sess["kind"] == "apikey":
         return {"x-api-key": sess["secret"]}
     return {"Authorization": f"Bearer {sess['secret']}"}
+
+
+# ---------------------------------------------------------------- settings
+# key: (environment variable or None, type, default)
+SETTINGS_SPEC = {
+    "immich_url": ("IMMICH_URL", "url", ""),
+    "immich_public_url": ("IMMICH_PUBLIC_URL", "url", ""),
+    "verify_tls": ("IMMICH_VERIFY_TLS", "bool", True),
+    "session_days": ("PHOTOFIN_SESSION_DAYS", "int", 30),
+    "title": ("PHOTOFIN_TITLE", "str", ""),
+    "album_id": ("PHOTOFIN_ALBUM_ID", "uuid", ""),
+    "subalbum_prefix": ("PHOTOFIN_SUBALBUM_PREFIX", "str", ""),
+    "hidden_tabs": (None, "tabs", []),
+    "landmarks": ("PHOTOFIN_LANDMARKS", "bool", True),
+    "landmark_min_photos": ("PHOTOFIN_LANDMARK_MIN_PHOTOS", "int", 3),
+}
+HIDEABLE_TABS = ("timeline", "journey", "albums", "people", "places", "favorites")
+HIDDEN_TABS: list = []
+LANDMARKS_ON = True
+LM_MIN_PHOTOS = 3
+
+
+class BadSetting(ValueError):
+    pass
+
+
+def _parse(key, kind, v):
+    """Validate one setting value (from JSON or an env string). Raises BadSetting."""
+    if kind == "bool":
+        if isinstance(v, str):
+            return v.strip().lower() not in ("0", "false", "no", "off", "")
+        return bool(v)
+    if kind == "int":
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            raise BadSetting(f"{key}: must be a whole number")
+        lo, hi = {"session_days": (1, 365), "landmark_min_photos": (1, 100)}[key]
+        if not lo <= n <= hi:
+            raise BadSetting(f"{key}: must be between {lo} and {hi}")
+        return n
+    if kind == "url":
+        v = (v or "").strip().rstrip("/") if isinstance(v, str) else None
+        if v is None or (v and not re.fullmatch(r"https?://[^\s/?#]+(/[^\s?#]*)?", v)):
+            raise BadSetting(f"{key}: must start with http:// or https://")
+        if v.endswith("/api"):
+            v = v[:-4]
+        return v
+    if kind == "uuid":
+        v = (v or "").strip().lower() if isinstance(v, str) else None
+        if v is None or (v and not re.fullmatch(UUID, v)):
+            raise BadSetting(f"{key}: not a valid album id")
+        return v
+    if kind == "str":
+        if not isinstance(v, str):
+            raise BadSetting(f"{key}: must be text")
+        v = v if key == "subalbum_prefix" else v.strip()  # a prefix may end in a space
+        if len(v) > 80:
+            raise BadSetting(f"{key}: too long")
+        return v
+    if kind == "tabs":
+        if not isinstance(v, list) or not all(isinstance(t, str) and t in HIDEABLE_TABS for t in v):
+            raise BadSetting(f"{key}: unknown tab")
+        return sorted(set(v))
+    raise BadSetting(key)
+
+
+def env_locked():
+    """{setting key: env var name} for settings fixed by the environment."""
+    out = {}
+    for key, (env, kind, _d) in SETTINGS_SPEC.items():
+        if env and os.environ.get(env, "").strip() != "":
+            out[key] = env
+    return out
+
+
+def stored_settings():
+    with _db_lock, db() as con:
+        rows = con.execute("SELECT key, value FROM settings").fetchall()
+    out = {}
+    for row in rows:
+        try:
+            out[row["key"]] = json.loads(row["value"])
+        except ValueError:
+            pass
+    return out
+
+
+def effective_settings():
+    stored, locked, out = stored_settings(), env_locked(), {}
+    for key, (env, kind, default) in SETTINGS_SPEC.items():
+        try:
+            if key in locked:
+                out[key] = _parse(key, kind, os.environ[env])
+            elif key in stored:
+                out[key] = _parse(key, kind, stored[key])
+            else:
+                out[key] = default
+        except BadSetting as e:
+            print(f"setting ignored: {e}", flush=True)
+            out[key] = default
+    return out
+
+
+def save_settings(changes: dict):
+    with _db_lock, db() as con:
+        for key, v in changes.items():
+            con.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (key, json.dumps(v)))
+
+
+def apply_settings():
+    """Load the effective settings into the module globals; drop caches that depend on them."""
+    global IMMICH_URL, IMMICH_PUBLIC_URL, VERIFY_TLS, SESSION_DAYS, SITE_TITLE, ALBUM_ID, ALBUM_MODE, SUB_PREFIX
+    global HIDDEN_TABS, LANDMARKS_ON, LM_MIN_PHOTOS
+    st = effective_settings()
+    old_tls = VERIFY_TLS
+    IMMICH_URL = st["immich_url"]
+    IMMICH_PUBLIC_URL = st["immich_public_url"] or IMMICH_URL
+    VERIFY_TLS = st["verify_tls"]
+    SESSION_DAYS = st["session_days"]
+    SITE_TITLE = st["title"] or "Photofin"
+    ALBUM_ID = st["album_id"]
+    ALBUM_MODE = bool(ALBUM_ID)
+    SUB_PREFIX = st["subalbum_prefix"]
+    HIDDEN_TABS = st["hidden_tabs"]
+    LANDMARKS_ON = st["landmarks"]
+    LM_MIN_PHOTOS = st["landmark_min_photos"]
+    _IDX.clear()
+    _LM_CACHE.clear()
+    return old_tls != VERIFY_TLS
+
+
+def make_client():
+    return httpx.AsyncClient(timeout=httpx.Timeout(30, read=120), verify=VERIFY_TLS, follow_redirects=False)
+
+
+async def probe_immich(url, verify=True):
+    """Check an Immich server answers. Returns its version string; raises BadSetting with a readable reason."""
+    try:
+        async with httpx.AsyncClient(timeout=10, verify=verify, follow_redirects=False) as c:
+            ping = await c.get(f"{url}/api/server/ping")
+            if ping.status_code != 200 or (ping.json() or {}).get("res") != "pong":
+                raise BadSetting("That address answered, but it doesn't look like Immich.")
+            ver = await c.get(f"{url}/api/server/version")
+            v = ver.json() if ver.status_code == 200 else {}
+            return ".".join(str(v.get(k, "?")) for k in ("major", "minor", "patch")) if v else "unknown"
+    except BadSetting:
+        raise
+    except httpx.ConnectError:
+        raise BadSetting("Can't connect to that address from the Photofin server.")
+    except httpx.TimeoutException:
+        raise BadSetting("Immich didn't answer in time.")
+    except httpx.HTTPError as e:
+        if "CERTIFICATE" in str(e).upper():
+            raise BadSetting("The TLS certificate isn't trusted. Turn off certificate checking if it's self-signed.")
+        raise BadSetting(f"Can't reach Immich: {e.__class__.__name__}")
+    except ValueError:
+        raise BadSetting("That address answered, but it doesn't look like Immich.")
 
 
 # ---------------------------------------------------------------- read-only allowlist
@@ -135,12 +313,12 @@ ALLOW_POST = [re.compile(p) for p in (r"search/(smart|metadata|random|statistics
 # down to that album's assets, single assets outside it return 404, people are
 # only the named people who appear in it, and the name/merge writes are off.
 
-ALBUM_ID = os.environ.get("PHOTOFIN_ALBUM_ID", "").strip().lower()
-ALBUM_MODE = bool(re.fullmatch(UUID, ALBUM_ID))
-SITE_TITLE = os.environ.get("PHOTOFIN_TITLE", "").strip() or "Photofin"
+ALBUM_ID = ""          # set by apply_settings()
+ALBUM_MODE = False
+SITE_TITLE = "Photofin"
 # Optional: albums named "<prefix>…" whose assets all lie inside the main album
 # are shown too (prefix stripped), e.g. "Family · Christmas 2023".
-SUB_PREFIX = os.environ.get("PHOTOFIN_SUBALBUM_PREFIX", "")
+SUB_PREFIX = ""
 ALBUM_TTL = 600
 _IDX: dict[str, tuple[float, dict]] = {}
 _idx_locks: dict[str, asyncio.Lock] = {}
@@ -337,11 +515,27 @@ def note_fail(ip):
 client: httpx.AsyncClient
 
 
+SETUP_CODE = None  # one-time code for the first-run wizard, printed to the log
+
+
+def new_setup_code():
+    global SETUP_CODE
+    raw = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(8))
+    SETUP_CODE = f"{raw[:4]}-{raw[4:]}"
+    bar = "=" * 60
+    print(f"\n{bar}\n  Photofin isn't set up yet. Open it in your browser and enter\n"
+          f"  this setup code:  {SETUP_CODE}\n{bar}\n", flush=True)
+
+
 @asynccontextmanager
 async def lifespan(_app):
     global client
     init_db()
-    client = httpx.AsyncClient(timeout=httpx.Timeout(30, read=120), verify=VERIFY_TLS, follow_redirects=False)
+    apply_settings()
+    purge_sessions()
+    client = make_client()
+    if not IMMICH_URL:
+        new_setup_code()
     yield
     await client.aclose()
 
@@ -368,23 +562,44 @@ async def healthz():
     return {"ok": True, "version": VERSION}
 
 
+async def refresh_admin(sess):
+    """Re-check the Immich admin flag (it can change, and pre-0.2 sessions don't have it)."""
+    try:
+        me = await client.get(f"{IMMICH_URL}/api/users/me", headers=auth_headers(sess), timeout=5)
+    except httpx.HTTPError:
+        return
+    if me.status_code != 200:
+        return
+    flag = 1 if me.json().get("isAdmin") else 0
+    if flag != sess.get("is_admin"):
+        sess["is_admin"] = flag
+        with _db_lock, db() as con:
+            con.execute("UPDATE sessions SET is_admin=? WHERE id=?", (flag, sess["id"]))
+
+
 @r.get("/api/config")
 async def config(request: Request):
     sess = get_session(request)
+    if sess and IMMICH_URL:
+        await refresh_admin(sess)
     return {
         "version": VERSION,
         "configured": bool(IMMICH_URL),
         "immichUrl": None if ALBUM_MODE else IMMICH_PUBLIC_URL,
         "albumMode": ALBUM_MODE,
         "title": SITE_TITLE,
-        "user": {"id": sess["user_id"], "name": sess["name"], "email": sess["email"], "kind": sess["kind"]} if sess else None,
+        "hiddenTabs": HIDDEN_TABS,
+        "landmarks": LANDMARKS_ON,
+        "user": {"id": sess["user_id"], "name": sess["name"], "email": sess["email"], "kind": sess["kind"],
+                 "isAdmin": bool(sess.get("is_admin"))} if sess else None,
+        "prefs": load_prefs(sess) if sess else None,
     }
 
 
 @r.post("/api/login")
 async def login(request: Request):
     if not IMMICH_URL:
-        return JSONResponse({"error": "IMMICH_URL is not set on the server."}, 500)
+        return JSONResponse({"error": "Photofin isn't set up yet."}, 503)
     ip = request.client.host if request.client else "?"
     if throttled(ip):
         return JSONResponse({"error": "Too many failed attempts. Try again in a few minutes."}, 429)
@@ -412,7 +627,7 @@ async def login(request: Request):
                 return JSONResponse({"error": "Wrong email or password."}, 401)
             d = res.json()
             kind, secret = "bearer", d["accessToken"]
-            user = {"id": d.get("userId"), "name": d.get("name"), "email": d.get("userEmail")}
+            user = {"id": d.get("userId"), "name": d.get("name"), "email": d.get("userEmail"), "isAdmin": d.get("isAdmin")}
     except httpx.HTTPError as e:
         return JSONResponse({"error": f"Can't reach Immich: {e.__class__.__name__}"}, 502)
     tok = new_session(kind, secret, user)
@@ -435,6 +650,273 @@ async def logout(request: Request):
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(COOKIE, path=URL_BASE or "/")
     return resp
+
+
+# ---------------------------------------------------------------- first-run setup
+# Only while no Immich address is configured. Needs the code printed in the
+# container log, so whoever reaches a fresh install first can't take it over.
+
+def _code_ok(code):
+    norm = lambda c: re.sub(r"[^A-Z0-9]", "", (c or "").upper())
+    return bool(SETUP_CODE) and secrets.compare_digest(norm(code), norm(SETUP_CODE))
+
+
+async def _setup_guard(request: Request):
+    if IMMICH_URL:
+        return None, JSONResponse({"error": "Photofin is already set up."}, 409)
+    ip = request.client.host if request.client else "?"
+    if throttled(ip):
+        return None, JSONResponse({"error": "Too many failed attempts. Try again in a few minutes."}, 429)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return None, JSONResponse({"error": "bad request"}, 400)
+    if not _code_ok(body.get("code")):
+        note_fail(ip)
+        return None, JSONResponse({"error": "That setup code isn't right. It's printed in the Photofin container log."}, 403)
+    try:
+        url = _parse("immich_url", "url", body.get("url"))
+    except BadSetting:
+        return None, JSONResponse({"error": "Enter the Immich address, starting with http:// or https://"}, 400)
+    if not url:
+        return None, JSONResponse({"error": "Enter the Immich address."}, 400)
+    return {**body, "url": url, "verifyTls": body.get("verifyTls", True) is not False}, None
+
+
+@r.post("/api/setup/check")
+async def setup_check(request: Request):
+    body, err = await _setup_guard(request)
+    if err:
+        return err
+    try:
+        version = await probe_immich(body["url"], body["verifyTls"])
+    except BadSetting as e:
+        return JSONResponse({"error": str(e)}, 400)
+    return {"ok": True, "version": version}
+
+
+@r.post("/api/setup/finish")
+async def setup_finish(request: Request):
+    global client
+    body, err = await _setup_guard(request)
+    if err:
+        return err
+    try:
+        await probe_immich(body["url"], body["verifyTls"])
+        async with httpx.AsyncClient(timeout=30, verify=body["verifyTls"]) as c:
+            res = await c.post(f"{body['url']}/api/auth/login",
+                               json={"email": body.get("email", ""), "password": body.get("password", "")})
+    except BadSetting as e:
+        return JSONResponse({"error": str(e)}, 400)
+    except httpx.HTTPError as e:
+        return JSONResponse({"error": f"Can't reach Immich: {e.__class__.__name__}"}, 502)
+    if res.status_code not in (200, 201):
+        note_fail(request.client.host if request.client else "?")
+        return JSONResponse({"error": "Wrong email or password."}, 401)
+    d = res.json()
+    if not d.get("isAdmin"):
+        return JSONResponse({"error": "That account isn't an Immich admin. Sign in with an admin account to set up Photofin."}, 403)
+    save_settings({"immich_url": body["url"], "verify_tls": body["verifyTls"]})
+    tls_changed = apply_settings()
+    if tls_changed:
+        old, client = client, make_client()
+        await old.aclose()
+    global SETUP_CODE
+    SETUP_CODE = None
+    user = {"id": d.get("userId"), "name": d.get("name"), "email": d.get("userEmail"), "isAdmin": True}
+    tok = new_session("bearer", d["accessToken"], user)
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(COOKIE, tok, max_age=SESSION_DAYS * 86400, httponly=True, samesite="lax",
+                    secure=secure_cookie(request), path=URL_BASE or "/")
+    return resp
+
+
+# ---------------------------------------------------------------- settings (Immich admins only)
+
+async def require_admin(request: Request):
+    """The session, if it belongs to an Immich admin (checked live with Immich), else an error response."""
+    sess = get_session(request)
+    if not sess:
+        return None, JSONResponse({"error": "not signed in"}, 401)
+    try:
+        me = await client.get(f"{IMMICH_URL}/api/users/me", headers=auth_headers(sess))
+    except httpx.HTTPError as e:
+        return None, JSONResponse({"error": f"Can't reach Immich: {e.__class__.__name__}"}, 502)
+    if me.status_code == 401:
+        drop_session(sess["id"])
+        return None, JSONResponse({"error": "Immich session expired"}, 401)
+    if me.status_code != 200 or not me.json().get("isAdmin"):
+        return None, JSONResponse({"error": "Only Immich admins can change Photofin's settings."}, 403)
+    return sess, None
+
+
+async def _settings_payload():
+    try:
+        immich = await probe_immich(IMMICH_URL, VERIFY_TLS)
+        status = {"ok": True, "version": immich}
+    except BadSetting as e:
+        status = {"ok": False, "error": str(e)}
+    return {
+        "values": effective_settings(),
+        "locked": env_locked(),
+        "defaults": {k: d for k, (_e, _t, d) in SETTINGS_SPEC.items()},
+        "hideableTabs": HIDEABLE_TABS,
+        "urlBase": URL_BASE,
+        "version": VERSION,
+        "immich": status,
+    }
+
+
+@r.get("/api/settings")
+async def get_settings(request: Request):
+    _sess, err = await require_admin(request)
+    return err or await _settings_payload()
+
+
+@r.put("/api/settings")
+async def put_settings(request: Request):
+    global client
+    sess, err = await require_admin(request)
+    if err:
+        return err
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict) or not body:
+        return JSONResponse({"error": "bad request"}, 400)
+    locked, changes = env_locked(), {}
+    try:
+        for key, v in body.items():
+            if key not in SETTINGS_SPEC:
+                raise BadSetting(f"unknown setting {key}")
+            if key in locked:
+                raise BadSetting(f"{key} is set by {locked[key]} and can't be changed here")
+            changes[key] = _parse(key, SETTINGS_SPEC[key][1], v)
+    except BadSetting as e:
+        return JSONResponse({"error": str(e)}, 400)
+    if changes.get("immich_url") == "":
+        return JSONResponse({"error": "The Immich address can't be empty."}, 400)
+    old = effective_settings()
+    url_changed = "immich_url" in changes and changes["immich_url"] != old["immich_url"]
+    verify = changes.get("verify_tls", old["verify_tls"])
+    try:
+        if url_changed or ("verify_tls" in changes and changes["verify_tls"] != old["verify_tls"]):
+            await probe_immich(changes.get("immich_url", old["immich_url"]), verify)
+        if changes.get("album_id") and changes["album_id"] != old["album_id"] and not url_changed:
+            res = await client.get(f"{IMMICH_URL}/api/albums/{changes['album_id']}", params={"withoutAssets": "true"},
+                                   headers=auth_headers(sess))
+            if res.status_code != 200:
+                raise BadSetting("Your account can't open that album.")
+    except BadSetting as e:
+        return JSONResponse({"error": str(e)}, 400)
+    except httpx.HTTPError as e:
+        return JSONResponse({"error": f"Can't reach Immich: {e.__class__.__name__}"}, 502)
+    save_settings(changes)
+    if apply_settings():
+        old_client, client = client, make_client()
+        await old_client.aclose()
+    out = await _settings_payload()
+    if url_changed:
+        # sign-ins belong to the old server
+        drop_all_sessions()
+        out["signedOut"] = True
+    return out
+
+
+@r.post("/api/settings/test")
+async def test_settings(request: Request):
+    _sess, err = await require_admin(request)
+    if err:
+        return err
+    try:
+        body = await request.json()
+        url = _parse("immich_url", "url", body.get("url") or IMMICH_URL)
+        version = await probe_immich(url, body.get("verifyTls", VERIFY_TLS) is not False)
+    except (BadSetting, ValueError, AttributeError) as e:
+        return JSONResponse({"error": str(e) or "bad request"}, 400)
+    return {"ok": True, "version": version}
+
+
+@r.get("/api/settings/albums")
+async def settings_albums(request: Request):
+    """Albums the admin can pick for album mode (not limited by album mode itself)."""
+    sess, err = await require_admin(request)
+    if err:
+        return err
+    out, seen = [], set()
+    try:
+        for params in ({}, {"shared": "true"}):
+            res = await client.get(f"{IMMICH_URL}/api/albums", params=params, headers=auth_headers(sess))
+            for al in res.json() if res.status_code == 200 else []:
+                if al["id"] in seen:
+                    continue
+                seen.add(al["id"])
+                out.append({"id": al["id"], "name": al.get("albumName", ""), "count": al.get("assetCount", 0),
+                            "shared": bool(al.get("shared")), "cover": al.get("albumThumbnailAssetId")})
+    except httpx.HTTPError as e:
+        return JSONResponse({"error": f"Can't reach Immich: {e.__class__.__name__}"}, 502)
+    out.sort(key=lambda a: a["name"].lower())
+    return out
+
+
+# ---------------------------------------------------------------- per-person preferences
+
+PREF_SPEC = {
+    "startPage": lambda v: v if v in ("home", "timeline", "journey", "albums", "people", "places", "favorites") else None,
+    "slideshowSeconds": lambda v: int(v) if isinstance(v, (int, float)) and 2 <= v <= 60 else None,
+    "mapCities": lambda v: v if isinstance(v, bool) else None,
+    "mapLandmarks": lambda v: v if isinstance(v, bool) else None,
+    "placeSort": lambda v: v if isinstance(v, str) and re.fullmatch(r"[a-z-]{1,20}", v) else None,
+    "albumSort": lambda v: v if isinstance(v, str) and re.fullmatch(r"[a-z-]{1,20}", v) else None,
+    "viewerInfo": lambda v: v if isinstance(v, bool) else None,
+}
+
+
+def load_prefs(sess):
+    with _db_lock, db() as con:
+        row = con.execute("SELECT value FROM prefs WHERE owner=?", (_owner_key(sess),)).fetchone()
+    try:
+        return json.loads(row["value"]) if row else {}
+    except ValueError:
+        return {}
+
+
+@r.get("/api/prefs")
+async def get_prefs(request: Request):
+    sess = get_session(request)
+    return load_prefs(sess) if sess else JSONResponse({"error": "not signed in"}, 401)
+
+
+@r.put("/api/prefs")
+async def put_prefs(request: Request):
+    sess = get_session(request)
+    if not sess:
+        return JSONResponse({"error": "not signed in"}, 401)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "bad request"}, 400)
+    prefs = load_prefs(sess)
+    for k, v in body.items():
+        check = PREF_SPEC.get(k)
+        if check is None:
+            return JSONResponse({"error": f"unknown preference {k}"}, 400)
+        if v is None:
+            prefs.pop(k, None)
+            continue
+        ok = check(v)
+        if ok is None:
+            return JSONResponse({"error": f"bad value for {k}"}, 400)
+        prefs[k] = ok
+    with _db_lock, db() as con:
+        con.execute("INSERT INTO prefs (owner, value) VALUES (?, ?) ON CONFLICT(owner) DO UPDATE SET value=excluded.value",
+                    (_owner_key(sess), json.dumps(prefs)))
+    return prefs
 
 
 @r.post("/api/people/{pid}/name")
@@ -520,7 +1002,6 @@ _LM = None  # list of dicts
 _LM_GRID: dict[tuple[int, int], list[int]] = {}
 _LM_CACHE: dict[str, tuple[float, list]] = {}
 LM_CELL = 0.1  # degrees
-LM_MIN_PHOTOS = 3
 
 
 def _lm_load():
@@ -601,6 +1082,8 @@ def lm_tally(markers):
     return out
 
 async def user_landmarks(sess):
+    if not LANDMARKS_ON:
+        return []
     key = _owner_key(sess)
     hit = _LM_CACHE.get(key)
     if hit and time.time() - hit[0] < 3600:

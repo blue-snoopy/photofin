@@ -43,6 +43,10 @@ const P = {
   live: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm0-6a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16z',
   fullscreen: 'M7 14H5v5h5v-2H7zm-2-4h2V7h3V5H5zm12 7h-3v2h5v-5h-2zM14 5v2h3v3h2V5z',
   text: 'M14 17H4v2h10zm6-8H4v2h16zM4 15h16v-2H4zM4 5v2h16V5z',
+  settings: 'M19.4 13a7.8 7.8 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L15 3.3h-4l-.4 2.6a7.6 7.6 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.8 7.8 0 0 0 0 2l-2.2 1.6 2 3.5 2.5-1a7.6 7.6 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.6 7.6 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z',
+  tune: 'M3 17v2h6v-2zM3 5v2h10V5zm10 16v-2h8v-2h-8v-2h-2v6zM7 9v2H3v2h4v2h2V9zm14 4v-2H11v2zm-6-4h2V7h4V5h-4V3h-2z',
+  check: 'M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z',
+  lock: 'M18 8h-1V6a5 5 0 0 0-10 0v2H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10a2 2 0 0 0-2-2zm-6 9a2 2 0 1 1 0-4 2 2 0 0 1 0 4zm3.1-9H8.9V6a3.1 3.1 0 0 1 6.2 0z',
 };
 const icon = (n, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${P[n]}"/></svg>`;
 
@@ -98,6 +102,32 @@ const fmtBytes = b => { if (!b) return ''; const u = ['B', 'KB', 'MB', 'GB']; le
 const shuffle = a => { a = [...a]; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1));[a[i], a[j]] = [a[j], a[i]]; } return a; };
 const toast = msg => { const t = h(`<div class="toast">${esc(msg)}</div>`); document.body.append(t); setTimeout(() => t.remove(), 3200); };
 const immichLink = p => CFG.immichUrl ? CFG.immichUrl + p : null;
+
+// Per-person preferences: saved on the server for the signed-in account
+// (falls back to what this browser remembered before 0.2).
+const LEGACY = { albumSort: ['pf.albumSort', v => v], placeSort: ['pf.placeSort', v => v], mapLandmarks: ['pf.mapLandmarks', v => v !== '0'], mapCities: ['pf.mapCities', v => v !== '0'], viewerInfo: ['pf.info', v => v === '1'] };
+let prefTimer = null, prefPending = {};
+function getPref(k, def) {
+  const v = CFG?.prefs?.[k];
+  if (v !== undefined && v !== null) return v;
+  const l = LEGACY[k]; const raw = l && localStorage.getItem(l[0]);
+  return raw !== null && raw !== undefined && l ? l[1](raw) : def;
+}
+function setPref(k, v) {
+  if (!CFG.prefs) CFG.prefs = {};
+  CFG.prefs[k] = v; prefPending[k] = v;
+  clearTimeout(prefTimer);
+  prefTimer = setTimeout(async () => {
+    const body = prefPending; prefPending = {};
+    try { const r = await fetch('api/prefs', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); if (r.ok) CFG.prefs = await r.json(); } catch { }
+  }, 400);
+}
+async function sendJSON(method, url, body) {
+  const r = await fetch(url, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), { status: r.status });
+  return j;
+}
 
 // A "lite" asset is all the grid and viewer need.
 const lite = a => ({
@@ -251,6 +281,8 @@ function peopleRow(assets, title, exclude) {
 // ------------------------------------------------------------------ shell
 const TABS = [['home', 'Home', 'home'], ['timeline', 'Timeline', 'calendar'], ['journey', 'Journey', 'history'], ['albums', 'Albums', 'album'], ['people', 'People', 'people'], ['places', 'Places', 'place'], ['favorites', 'Favorites', 'heart']];
 
+const PLACE_SORTS = [['country', 'By country'], ['az', 'A–Z']];
+const visibleTabs = () => TABS.filter(([k]) => !(CFG.hiddenTabs || []).includes(k));
 function shell() {
   const app = $('#app');
   const initial = (CFG.user.name || '?').trim()[0]?.toUpperCase() || '?';
@@ -258,7 +290,7 @@ function shell() {
     <header class="top">
       <button class="iconbtn" id="burger" aria-label="Menu">${icon('menu')}</button>
       <a class="brand" href="#/home"><img src="static/logo.png" alt=""><span>${esc(CFG.title || 'Photofin')}</span></a>
-      <nav class="tabs">${TABS.map(([k, l]) => `<a href="#/${k}" data-k="${k}">${l}${k === 'journey' ? '<sup class="beta">beta</sup>' : ''}</a>`).join('')}</nav>
+      <nav class="tabs">${visibleTabs().map(([k, l]) => `<a href="#/${k}" data-k="${k}">${l}${k === 'journey' ? '<sup class="beta">beta</sup>' : ''}</a>`).join('')}</nav>
       <div class="spacer"></div>
       <form class="searchbox hidden" id="searchform"><input id="q" type="search" placeholder="Search photos, people, places…" autocomplete="off"><button class="iconbtn" type="button" id="qclose" aria-label="Close search">×</button></form>
       <button class="iconbtn" id="searchbtn" aria-label="Search">${icon('search')}</button>
@@ -268,13 +300,17 @@ function shell() {
     <nav class="drawer" id="drawer">
       <div class="brand"><img src="static/logo.png" alt="">${esc(CFG.title || 'Photofin')}</div>
       <h4>Library</h4>
-      ${TABS.map(([k, l, i]) => `<a href="#/${k}" data-k="${k}">${icon(i)}${l}</a>`).join('')}
+      ${visibleTabs().map(([k, l, i]) => `<a href="#/${k}" data-k="${k}">${icon(i)}${l}</a>`).join('')}
       <h4>Account</h4>
+      <a href="#/preferences" data-k="preferences">${icon('tune')}Preferences</a>
+      ${CFG.user.isAdmin ? `<a href="#/settings" data-k="settings">${icon('settings')}Settings</a>` : ''}
       ${CFG.immichUrl ? `<a href="${esc(CFG.immichUrl)}" target="_blank" rel="noopener">${icon('external')}Open Immich</a>` : ''}
       <button id="drawerlogout">${icon('logout')}Sign out</button>
     </nav>
     <div class="menu hidden" id="usermenu">
       <div class="who"><b>${esc(CFG.user.name || 'Signed in')}</b><small>${esc(CFG.user.email || (CFG.user.kind === 'apikey' ? 'API key' : ''))}</small></div>
+      <a href="#/preferences">${icon('tune')}Preferences</a>
+      ${CFG.user.isAdmin ? `<a href="#/settings">${icon('settings')}Settings</a>` : ''}
       ${CFG.immichUrl ? `<a href="${esc(CFG.immichUrl)}" target="_blank" rel="noopener">${icon('external')}Open Immich</a>` : ''}
       <button id="logout">${icon('logout')}Sign out</button>
       <div class="who" style="border:0;border-top:1px solid var(--line);margin:.3rem 0 0;padding-top:.6rem"><small>Photofin ${esc(CFG.version)} · view-only</small></div>
@@ -286,7 +322,7 @@ function shell() {
   scrim.onclick = closeAll;
   drawer.addEventListener('click', e => { if (e.target.closest('a')) closeAll(); });
   $('#userbtn').onclick = e => { e.stopPropagation(); menu.classList.toggle('hidden'); };
-  document.addEventListener('click', e => { if (!e.target.closest('#usermenu')) menu.classList.add('hidden'); });
+  document.addEventListener('click', e => { if (!e.target.closest('#usermenu') || e.target.closest('#usermenu a')) menu.classList.add('hidden'); });
   const logout = async () => { await fetch('api/logout', { method: 'POST' }); location.hash = ''; location.reload(); };
   $('#logout').onclick = logout; $('#drawerlogout').onclick = logout;
   const sf = $('#searchform'), q = $('#q');
@@ -308,7 +344,7 @@ async function route() {
   if (VIEW.el) closeViewer(true);
   scrollMemory.set(currentKey, scrollY);
   cleanups.forEach(f => f()); cleanups = [];
-  const raw = location.hash.replace(/^#\/?/, '') || 'home';
+  const raw = location.hash.replace(/^#\/?/, '') || getPref('startPage', 'home');
   const [path, qs] = raw.split('?');
   const parts = path.split('/').map(decodeURIComponent);
   const params = new URLSearchParams(qs || '');
@@ -317,7 +353,7 @@ async function route() {
   main.innerHTML = '<div class="spinner"></div>';
   main.className = '';
   $$('.tabs a, .drawer a[data-k]').forEach(a => a.classList.toggle('on', a.dataset.k === parts[0]));
-  const pages = { journey: pageJourney, landmark: pageLandmark, home: pageHome, timeline: pageTimeline, albums: pageAlbums, album: pageAlbum, people: pagePeople, person: pagePerson, places: pagePlaces, place: pagePlace, favorites: pageFavorites, memory: pageMemory, search: pageSearch };
+  const pages = { settings: pageSettings, preferences: pagePreferences, journey: pageJourney, landmark: pageLandmark, home: pageHome, timeline: pageTimeline, albums: pageAlbums, album: pageAlbum, people: pagePeople, person: pagePerson, places: pagePlaces, place: pagePlace, favorites: pageFavorites, memory: pageMemory, search: pageSearch };
   const fn = pages[parts[0]] || pageHome;
   try {
     const el = await fn(parts.slice(1), params);
@@ -405,7 +441,7 @@ async function pageAlbums() {
     <select aria-label="Sort"><option value="recent">Recently updated</option><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="name">Name</option><option value="size">Most items</option></select></div>
     <div class="grid"></div></div>`);
   const grid = $('.grid', el), sel = $('select', el), filt = $('.filter', el);
-  sel.value = localStorage.getItem('pf.albumSort') || 'recent';
+  sel.value = getPref('albumSort', 'recent');
   const sorters = {
     recent: (a, b) => (b.lastModifiedAssetTimestamp || '').localeCompare(a.lastModifiedAssetTimestamp || ''),
     newest: (a, b) => (b.endDate || '').localeCompare(a.endDate || ''),
@@ -414,7 +450,7 @@ async function pageAlbums() {
     size: (a, b) => b.assetCount - a.assetCount,
   };
   const draw = () => {
-    localStorage.setItem('pf.albumSort', sel.value);
+    setPref('albumSort', sel.value);
     const f = filt.value.trim().toLowerCase();
     grid.replaceChildren(...albums.filter(a => !f || a.albumName.toLowerCase().includes(f)).sort(sorters[sel.value]).map(albumCard));
     if (!grid.children.length) grid.append(h('<p class="empty">No albums.</p>'));
@@ -776,10 +812,10 @@ async function worldMap(cities) {
     drawLabels();
   };
   el.fit = fit;
-  let lmOn = localStorage.getItem('pf.mapLandmarks') !== '0';
+  let lmOn = getPref('mapLandmarks', true);
   const lmBtn = $('[data-z=lm]', el);
   function showLm(on) {
-    lmOn = on; localStorage.setItem('pf.mapLandmarks', on ? '1' : '0');
+    if (lmOn !== on) setPref('mapLandmarks', on); lmOn = on;
     lmBtn.classList.toggle('on', on);
     lmBtn.title = on ? 'Hide landmarks' : 'Show landmarks';
     for (const p of pts) if (p.lm) {
@@ -789,10 +825,10 @@ async function worldMap(cities) {
     drawLabels();
     el.onLayers?.();
   }
-  let cityOn = localStorage.getItem('pf.mapCities') !== '0';
+  let cityOn = getPref('mapCities', true);
   const cityBtn = $('[data-z=city]', el);
   function showCities(on) {
-    cityOn = on; localStorage.setItem('pf.mapCities', on ? '1' : '0');
+    if (cityOn !== on) setPref('mapCities', on); cityOn = on;
     cityBtn.classList.toggle('onblue', on);
     cityBtn.title = on ? 'Hide cities' : 'Show cities';
     for (const p of pts) if (!p.lm) {
@@ -845,7 +881,7 @@ async function pagePlaces() {
   const cities = await api('search/cities');
   const el = h(`<div class="page"><div class="pagehead"><h1>Places</h1><span class="count">${plural(cities.length, 'place')}</span><div class="spacer"></div>
     <input class="filter" type="search" placeholder="Filter places">
-    <select aria-label="Group"><option value="country">By country</option><option value="az">A–Z</option></select></div><div class="mapslot"></div><div class="list"></div></div>`);
+    <select aria-label="Group">${PLACE_SORTS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div><div class="mapslot"></div><div class="list"></div></div>`);
   const list = $('.list', el), filt = $('.filter', el), sel = $('select', el);
   let map = null, picked = null, pickedLm = null, lookalike = null, lmT = null, lms = null, lmAll = false;
   const lmMatch = f => (lms || []).filter(l => [l.name, l.parent?.name, kindLabel(l.kind)].some(v => (v || '').toLowerCase().includes(f)));
@@ -857,14 +893,14 @@ async function pagePlaces() {
     if (lms) m.addLandmarks(lms);
     m.onLayers = () => draw(); const f = filt.value.trim().toLowerCase(); if (f) { m.filter(f); m.fit(); } });
   soft(pf('api/landmarks')).then(r => { lms = r || []; map?.addLandmarks(lms); draw(); const f = filt.value.trim().toLowerCase(); if (f && map) map.filter(f); });
-  sel.value = localStorage.getItem('pf.placeSort') || 'country';
+  sel.value = getPref('placeSort', 'country');
   const lmSection = (title, items, extra = '') => {
     const sec = h(`<div class="${extra}"><h2 style="font-size:1.25rem;margin:1.6rem 0 .8rem;display:flex;align-items:center;gap:.5rem">${title}</h2><div class="grid wide"></div></div>`);
     $('.grid', sec).append(...items);
     return sec;
   };
   const draw = () => {
-    localStorage.setItem('pf.placeSort', sel.value);
+    setPref('placeSort', sel.value);
     const f = filt.value.trim().toLowerCase();
     const shown = cities.filter(c => { const x = c.exifInfo || {}; return !f || [x.city, x.state, x.country].some(v => (v || '').toLowerCase().includes(f)); })
       .sort((a, b) => (a.exifInfo?.city || '').localeCompare(b.exifInfo?.city || ''));
@@ -1311,7 +1347,7 @@ async function pageJourney() {
 const VIEW = { el: null };
 function openViewer(items, idx, { loadMore, slideshow = false } = {}) {
   if (VIEW.el) closeViewer(true);
-  Object.assign(VIEW, { items, idx, loadMore, playing: false, timer: null, info: localStorage.getItem('pf.info') === '1', idleT: null });
+  Object.assign(VIEW, { items, idx, loadMore, playing: false, timer: null, info: getPref('viewerInfo', false), idleT: null });
   const el = h(`<div class="viewer" role="dialog" aria-label="Photo viewer"><div class="stage">
       <div class="bar"><button class="iconbtn" data-a="close" aria-label="Close">${icon('back')}</button>
         <div class="title"><b></b><small></small></div><div class="spacer"></div>
@@ -1417,7 +1453,7 @@ function schedule(it) {
   const bar = $('.progress i', VIEW.el);
   bar.classList.remove('run'); bar.style.transitionDuration = '0s'; void bar.offsetWidth;
   if (it.type === 'VIDEO') return; // advances on 'ended'
-  const ms = 5000;
+  const ms = getPref('slideshowSeconds', 5) * 1000;
   bar.style.transitionDuration = ms + 'ms'; bar.classList.add('run');
   VIEW.timer = setTimeout(() => step(1), ms);
 }
@@ -1443,7 +1479,7 @@ function playLive() {
 }
 function toggleInfo(force) {
   VIEW.info = force ?? !VIEW.info;
-  localStorage.setItem('pf.info', VIEW.info ? '1' : '0');
+  setPref('viewerInfo', VIEW.info);
   $('.info', VIEW.el).classList.toggle('hidden', !VIEW.info);
   if (VIEW.info) renderInfo(VIEW.items[VIEW.idx]);
 }
@@ -1491,11 +1527,7 @@ function showLogin(useKey = false) {
   if (VIEW.el) closeViewer(true);
   removeEventListener('scroll', headerState);
   const app = $('#app');
-  if (!CFG.configured) {
-    app.innerHTML = `<div class="login"><form><div class="brand"><img src="static/logo.png" alt="">Photofin</div>
-      <p class="tag">Almost there</p><p>Set the <code>IMMICH_URL</code> environment variable on the Photofin container (for example <code>http://immich-server:2283</code>) and restart it.</p></form></div>`;
-    return;
-  }
+  if (!CFG.configured) return showSetup();
   app.innerHTML = `<div class="login"><form autocomplete="on">
     <div class="brand"><img src="static/logo.png" alt="">Photofin</div>
     <p class="tag">Sign in with your Immich account</p>
@@ -1505,7 +1537,7 @@ function showLogin(useKey = false) {
     <div class="err"></div>
     <button class="btn primary" type="submit">Sign in</button>
     <a class="switch" href="javascript:void 0">${useKey ? 'Use email and password instead' : 'Use an API key instead'}</a>
-    <p class="note">Photofin never changes or deletes your photos. The only thing it can edit is people's names.</p></form></div>`;
+    <p class="note">Photofin never changes or deletes your photos. It can only rename people and albums.</p></form></div>`;
   const f = $('form', app);
   $('.switch', f).onclick = () => showLogin(!useKey);
   f.onsubmit = async e => {
@@ -1520,6 +1552,202 @@ function showLogin(useKey = false) {
     } catch (err) { $('.err', f).textContent = err.message; btn.disabled = false; }
   };
   $('input', f).focus();
+}
+
+// ------------------------------------------------------------------ first-run setup
+function showSetup(step = 1, st = {}) {
+  removeEventListener('scroll', headerState);
+  const app = $('#app');
+  const dots = `<div class="steps">${[1, 2, 3].map(n => `<i class="${n === step ? 'on' : n < step ? 'done' : ''}"></i>`).join('')}</div>`;
+  const head = (tag) => `<div class="brand"><img src="static/logo.png" alt="">Photofin</div>${dots}<p class="tag">${tag}</p>`;
+  if (step === 1) {
+    app.innerHTML = `<div class="login setup"><form autocomplete="off">${head('Welcome! Let’s connect Photofin to Immich.')}
+      <div class="field"><label for="code">Setup code</label><input id="code" required placeholder="XXXX-XXXX" value="${esc(st.code || '')}" spellcheck="false">
+        <small class="hint">Printed in the Photofin container log, for example with <code>docker logs photofin</code>.</small></div>
+      <div class="field"><label for="url">Immich address</label><input id="url" required placeholder="http://immich-server:2283" value="${esc(st.url || '')}" spellcheck="false">
+        <small class="hint">The address the Photofin <b>server</b> uses to reach Immich. Same Docker network: the Immich container name and port 2283.</small></div>
+      <label class="check"><input type="checkbox" id="tls" ${st.verifyTls === false ? '' : 'checked'}> Check the TLS certificate <small>(turn off for self-signed HTTPS)</small></label>
+      <div class="err"></div>
+      <button class="btn primary" type="submit">Connect</button></form></div>`;
+    const f = $('form', app);
+    f.onsubmit = async e => {
+      e.preventDefault();
+      const btn = $('button', f); btn.disabled = true; $('.err', f).textContent = '';
+      const next = { code: $('#code').value.trim(), url: $('#url').value.trim(), verifyTls: $('#tls').checked };
+      try { const j = await sendJSON('POST', 'api/setup/check', next); showSetup(2, { ...next, version: j.version }); }
+      catch (err) { $('.err', f).textContent = err.message; btn.disabled = false; }
+    };
+    $(st.code ? '#url' : '#code').focus();
+  } else if (step === 2) {
+    app.innerHTML = `<div class="login setup"><form autocomplete="on">${head(`Connected to Immich ${esc(st.version)}. Sign in with an Immich <b>admin</b> account.`)}
+      <div class="field"><label for="e">Email</label><input id="e" type="email" autocomplete="username" required></div>
+      <div class="field"><label for="p">Password</label><input id="p" type="password" autocomplete="current-password" required></div>
+      <div class="err"></div>
+      <button class="btn primary" type="submit">Sign in</button>
+      <a class="switch" href="javascript:void 0">‹ Back</a>
+      <p class="note">Immich admins can change Photofin’s settings later. Everyone else signs in with their own Immich account and sees only their own library.</p></form></div>`;
+    const f = $('form', app);
+    $('.switch', f).onclick = () => showSetup(1, st);
+    f.onsubmit = async e => {
+      e.preventDefault();
+      const btn = $('button', f); btn.disabled = true; $('.err', f).textContent = '';
+      try {
+        await sendJSON('POST', 'api/setup/finish', { ...st, email: $('#e').value, password: $('#p').value });
+        CFG = await (await fetch('api/config')).json();
+        showSetup(3, st);
+      } catch (err) {
+        $('.err', f).textContent = err.message; btn.disabled = false;
+        if (err.status === 409) setTimeout(boot, 1200);
+      }
+    };
+    $('#e').focus();
+  } else {
+    app.innerHTML = `<div class="login setup"><form>${head('Last step: a few basics. You can change all of this later in Settings.')}
+      <div class="field"><label for="title">Site name</label><input id="title" placeholder="Photofin" maxlength="80"></div>
+      <div class="field"><label for="album">What to show</label><select id="album"><option value="">The whole library (each person sees their own)</option></select>
+        <small class="hint">Or pick one album to make a site just for it, such as a “Family” album shared with relatives. <a href="https://github.com/blue-snoopy/photofin#album-mode" target="_blank" rel="noopener">About album mode</a></small></div>
+      <div class="err"></div>
+      <button class="btn primary" type="submit">Finish</button>
+      <a class="switch" href="javascript:void 0">Skip for now</a></form></div>`;
+    const f = $('form', app), sel = $('#album');
+    sendJSON('GET', 'api/settings/albums').then(list => {
+      sel.append(...list.map(a => h(`<option value="${esc(a.id)}">${esc(a.name || 'Untitled')} · ${plural(a.count, 'item')}${a.shared ? ' · shared' : ''}</option>`)));
+    }).catch(() => { });
+    $('.switch', f).onclick = () => { location.hash = ''; boot(); };
+    f.onsubmit = async e => {
+      e.preventDefault();
+      const btn = $('button', f); btn.disabled = true;
+      const body = {};
+      if ($('#title').value.trim()) body.title = $('#title').value.trim();
+      if (sel.value) body.album_id = sel.value;
+      try { if (Object.keys(body).length) await sendJSON('PUT', 'api/settings', body); location.hash = ''; await boot(); }
+      catch (err) { $('.err', f).textContent = err.message; btn.disabled = false; }
+    };
+    $('#title').focus();
+  }
+}
+
+// ------------------------------------------------------------------ settings (Immich admins)
+async function pageSettings() {
+  const el = h('<div class="page settings"><div class="pagehead"><h1>Settings</h1><span class="count">Only Immich admins see this page</span></div></div>');
+  let data;
+  try { data = await sendJSON('GET', 'api/settings'); }
+  catch (e) { el.append(h(`<p class="empty">${esc(e.status === 403 ? 'Only Immich admins can change Photofin’s settings.' : e.message)}</p>`)); return el; }
+  const V = data.values, L = data.locked;
+  const lockNote = k => L[k] ? `<span class="lock" title="Set by the ${esc(L[k])} environment variable">${icon('lock')}${esc(L[k])}</span>` : '';
+  const dis = k => L[k] ? 'disabled' : '';
+  const row = (k, label, control, hint = '') => `<div class="srow" data-k="${k}"><label for="s-${k}">${label}${lockNote(k)}</label><div>${control}${hint ? `<small class="hint">${hint}</small>` : ''}</div></div>`;
+  const text = (k, ph = '') => `<input id="s-${k}" type="text" value="${esc(V[k] ?? '')}" placeholder="${esc(ph)}" ${dis(k)} spellcheck="false">`;
+  const num = (k, min, max) => `<input id="s-${k}" type="number" min="${min}" max="${max}" value="${esc(V[k])}" ${dis(k)}>`;
+  const chk = (k, label) => `<label class="check"><input id="s-${k}" type="checkbox" ${V[k] ? 'checked' : ''} ${dis(k)}> ${label}</label>`;
+  const tabNames = Object.fromEntries(TABS.map(([k, l]) => [k, l]));
+  const form = h(`<form class="sform" autocomplete="off">
+    <section><h2>Immich server</h2>
+      ${row('immich_url', 'Immich address', text('immich_url', 'http://immich-server:2283'), 'How the Photofin server reaches Immich. Changing it signs everyone out.')}
+      ${row('immich_public_url', 'Public Immich address', text('immich_public_url', V.immich_url || 'https://photos.example.com'), 'Used for “Open in Immich” links. Leave empty to use the address above.')}
+      ${row('verify_tls', 'Certificates', chk('verify_tls', 'Check Immich’s TLS certificate'))}
+      <div class="srow"><span></span><div class="teststatus"><button type="button" class="btn small" id="testbtn">Test connection</button><span class="status ${data.immich.ok ? 'ok' : 'bad'}">${data.immich.ok ? `${icon('check')}Connected · Immich ${esc(data.immich.version)}` : esc(data.immich.error)}</span></div></div>
+    </section>
+    <section><h2>Site</h2>
+      ${row('title', 'Site name', text('title', 'Photofin'))}
+      <div class="srow" data-k="hidden_tabs"><label>Tabs</label><div class="tabchecks">
+        <label class="check"><input type="checkbox" checked disabled> Home</label>
+        ${data.hideableTabs.map(t => `<label class="check"><input type="checkbox" data-tab="${t}" ${V.hidden_tabs.includes(t) ? '' : 'checked'}> ${esc(tabNames[t] || t)}</label>`).join('')}
+        <small class="hint">Hidden tabs disappear from the menu for everyone. Their pages still open from links.</small></div></div>
+      ${row('session_days', 'Stay signed in for', num('session_days', 1, 365) + ' <span class="unit">days</span>')}
+    </section>
+    <section><h2>Album mode</h2>
+      ${row('album_id', 'Show', `<select id="s-album_id" ${dis('album_id')}><option value="">The whole library (each person sees their own)</option></select>`, 'Pick one album to make a site just for it. Everyone who signs in must have that album shared with them in Immich. Naming and merging people is turned off.')}
+      ${row('subalbum_prefix', 'Sub-album prefix', text('subalbum_prefix', 'Family · '), 'Also list albums whose names start with this, if all their photos are in the main album. The prefix is hidden from their names.')}
+    </section>
+    <section><h2>Landmarks</h2>
+      ${row('landmarks', 'Landmarks', chk('landmarks', 'Match photos to famous places (Eiffel Tower, Walt Disney World…)'))}
+      ${row('landmark_min_photos', 'Show a landmark from', num('landmark_min_photos', 1, 100) + ' <span class="unit">photos</span>')}
+    </section>
+    <section><h2>About</h2>
+      <div class="srow"><label>Photofin</label><div>${esc(data.version)} · <a href="https://github.com/blue-snoopy/photofin" target="_blank" rel="noopener">GitHub</a></div></div>
+      <div class="srow"><label>Immich</label><div>${data.immich.ok ? esc(data.immich.version) : 'not reachable'}</div></div>
+      <div class="srow"><label>URL base</label><div>${data.urlBase ? `<code>${esc(data.urlBase)}</code>` : 'none'} <small class="hint">Set with <code>PHOTOFIN_URL_BASE</code> (needs a restart).</small></div></div>
+    </section>
+    <div class="savebar"><span class="err"></span><button class="btn primary" type="submit">Save</button></div>
+  </form>`);
+  el.append(form);
+  const albumSel = $('#s-album_id', form);
+  if (V.album_id) albumSel.append(h(`<option value="${esc(V.album_id)}" selected>Current album</option>`));
+  sendJSON('GET', 'api/settings/albums').then(list => {
+    $$('option:not([value=""])', albumSel).forEach(o => o.remove());
+    let found = false;
+    albumSel.append(...list.map(a => { found ||= a.id === V.album_id; return h(`<option value="${esc(a.id)}">${esc(a.name || 'Untitled')} · ${plural(a.count, 'item')}${a.shared ? ' · shared' : ''}</option>`); }));
+    if (V.album_id && !found) albumSel.append(h(`<option value="${esc(V.album_id)}">Album ${esc(V.album_id.slice(0, 8))}… (not visible to you)</option>`));
+    albumSel.value = V.album_id || '';
+  }).catch(() => { });
+  const status = $('.status', form);
+  $('#testbtn', form).onclick = async () => {
+    status.className = 'status'; status.textContent = 'Testing…';
+    try { const j = await sendJSON('POST', 'api/settings/test', { url: $('#s-immich_url', form).value, verifyTls: $('#s-verify_tls', form).checked }); status.className = 'status ok'; status.innerHTML = `${icon('check')}Connected · Immich ${esc(j.version)}`; }
+    catch (e) { status.className = 'status bad'; status.textContent = e.message; }
+  };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const err = $('.savebar .err', form); err.textContent = '';
+    const now = {
+      immich_url: $('#s-immich_url', form).value.trim(), immich_public_url: $('#s-immich_public_url', form).value.trim(),
+      verify_tls: $('#s-verify_tls', form).checked, title: $('#s-title', form).value.trim(),
+      hidden_tabs: $$('[data-tab]', form).filter(c => !c.checked).map(c => c.dataset.tab),
+      session_days: +$('#s-session_days', form).value, album_id: albumSel.value,
+      subalbum_prefix: $('#s-subalbum_prefix', form).value, landmarks: $('#s-landmarks', form).checked,
+      landmark_min_photos: +$('#s-landmark_min_photos', form).value,
+    };
+    const changes = {};
+    for (const [k, v] of Object.entries(now)) if (!L[k] && JSON.stringify(v) !== JSON.stringify(V[k])) changes[k] = v;
+    if (!Object.keys(changes).length) { toast('Nothing changed'); return; }
+    if (changes.immich_url !== undefined && !confirm('Changing the Immich address signs everyone out, including you. Continue?')) return;
+    const btn = $('.savebar .btn', form); btn.disabled = true;
+    try {
+      const j = await sendJSON('PUT', 'api/settings', changes);
+      if (j.signedOut) { location.hash = ''; location.reload(); return; }
+      toast('Settings saved');
+      cache.albums = null;
+      await boot();
+    } catch (e2) { err.textContent = e2.message; btn.disabled = false; }
+  };
+  return el;
+}
+
+// ------------------------------------------------------------------ preferences (everyone)
+async function pagePreferences() {
+  const el = h(`<div class="page settings"><div class="pagehead"><h1>Preferences</h1><span class="count">Saved for your account on every device</span></div>
+    <form class="sform" onsubmit="return false">
+      <section><h2>General</h2>
+        <div class="srow"><label for="p-start">Start page</label><div><select id="p-start">${visibleTabs().map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')}</select></div></div>
+      </section>
+      <section><h2>Slideshow</h2>
+        <div class="srow"><label for="p-speed">Show each photo for</label><div class="range"><input id="p-speed" type="range" min="2" max="30" step="1"><span class="unit"></span></div></div>
+        <div class="srow"><label>Viewer</label><div><label class="check"><input id="p-info" type="checkbox"> Open with the info panel showing</label></div></div>
+      </section>
+      <section><h2>Places map</h2>
+        <div class="srow"><label>Show on the map</label><div>
+          <label class="check"><input id="p-cities" type="checkbox"> Cities</label>
+          ${CFG.landmarks ? '<label class="check"><input id="p-lm" type="checkbox"> Landmarks</label>' : ''}</div></div>
+        <div class="srow"><label for="p-psort">Group places</label><div><select id="p-psort"></select></div></div>
+      </section>
+    </form></div>`);
+  const saved = () => toast('Saved');
+  const start = $('#p-start', el);
+  start.value = getPref('startPage', 'home'); if (!start.value) start.value = 'home';
+  start.onchange = () => { setPref('startPage', start.value); saved(); };
+  const sp = $('#p-speed', el), unit = $('.range .unit', el);
+  sp.value = getPref('slideshowSeconds', 5); unit.textContent = `${sp.value} seconds`;
+  sp.oninput = () => { unit.textContent = `${sp.value} seconds`; };
+  sp.onchange = () => { setPref('slideshowSeconds', +sp.value); saved(); };
+  const bind = (id, k, def) => { const c = $(id, el); if (!c) return; c.checked = getPref(k, def); c.onchange = () => { setPref(k, c.checked); saved(); }; };
+  bind('#p-info', 'viewerInfo', false); bind('#p-cities', 'mapCities', true); bind('#p-lm', 'mapLandmarks', true);
+  // reuse the Places page's grouping options so they always match
+  const ps = $('#p-psort', el);
+  ps.innerHTML = PLACE_SORTS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('');
+  ps.value = getPref('placeSort', 'country');
+  ps.onchange = () => { setPref('placeSort', ps.value); saved(); };
+  return el;
 }
 
 // ------------------------------------------------------------------ boot

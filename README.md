@@ -23,6 +23,7 @@ Photofin is a web front end for [Immich](https://immich.app). It shows your phot
 - **People**: name unnamed people right on their card, merge duplicates, and get better portraits. Photofin picks a sharp, well-framed face instead of Immich's small thumbnail.
 - **Search**: Immich's smart search ("beach at sunset") plus places, people and landmarks.
 - **Album mode**: share one album (say, "Family") as its own site. Everything is limited to that album.
+- **Setup wizard, Settings and Preferences** in the web UI. No config files needed.
 - Works on phones and tablets.
 
 ## Quick start
@@ -36,7 +37,6 @@ services:
     ports:
       - "8099:8099"
     environment:
-      IMMICH_URL: http://immich_server:2283   # how Photofin reaches Immich
       TZ: Etc/UTC
     volumes:
       - ./config:/config
@@ -44,19 +44,36 @@ services:
 
 ```sh
 docker compose up -d
+docker logs photofin   # shows the one-time setup code
 ```
 
-Open `http://<host>:8099` and sign in with your **Immich email and password**, or with an Immich **API key**. Each person signs in with their own Immich account and sees their own library.
+Open `http://<host>:8099`. The **setup wizard** asks for:
 
-If Photofin runs in the same Docker network as Immich, use the Immich server's container name in `IMMICH_URL`. Otherwise use any address Photofin can reach, such as `http://192.168.1.10:2283`.
+1. The **setup code** from the container log. It stops anyone else who reaches a fresh install from setting it up first.
+2. Your **Immich address**, as the Photofin server reaches it. If Photofin runs in the same Docker network as Immich, use the Immich server's container name, for example `http://immich_server:2283`. Otherwise use any address Photofin can reach, such as `http://192.168.1.10:2283`.
+3. An **Immich admin** sign-in, then a site name and whether to show the whole library or [one album](#album-mode).
 
-## Configuration
+After that, everyone signs in with their own **Immich email and password**, or with an Immich **API key**, and sees their own library.
 
-Everything is set with environment variables.
+![Setup wizard](docs/wizard.png)
+
+## Settings
+
+Immich admins get a **Settings** page in the account menu: the Immich address (with a connection test), site name, which tabs show, how long sign-ins last, album mode with an album picker, and landmarks. Settings are stored in `/config/photofin.db`.
+
+Everyone gets **Preferences**, saved per account so they follow you between devices: start page, slideshow speed, whether the viewer opens with the info panel, and what the Places map shows.
+
+| Settings | Preferences |
+|---|---|
+| ![Settings](docs/settings.png) | ![Preferences](docs/prefs.png) |
+
+## Environment variables
+
+All optional. A setting given by an environment variable is locked in the Settings page (shown with a padlock), so compose-file setups keep working. With `IMMICH_URL` set, the setup wizard is skipped.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `IMMICH_URL` | (required) | Address Photofin uses to reach Immich, server side. |
+| `IMMICH_URL` | (set in the wizard) | Address Photofin uses to reach Immich, server side. |
 | `IMMICH_PUBLIC_URL` | `IMMICH_URL` | Address your browser uses for Immich, for "Open in Immich" links. |
 | `IMMICH_VERIFY_TLS` | `true` | Set to `false` if Immich uses a self-signed certificate. |
 | `PHOTOFIN_URL_BASE` | (empty) | Serve Photofin under a sub-path, for example `/photofin`. |
@@ -66,9 +83,9 @@ Everything is set with environment variables.
 | `PHOTOFIN_ALBUM_ID` | (empty) | Turns on [album mode](#album-mode) for this album id. |
 | `PHOTOFIN_SUBALBUM_PREFIX` | (empty) | Album mode: also show albums whose names start with this prefix. |
 | `PHOTOFIN_TITLE` | `Photofin` | Site title, mainly for album mode. |
+| `PHOTOFIN_LANDMARKS` | `true` | Set to `false` to turn off landmark matching. |
+| `PHOTOFIN_LANDMARK_MIN_PHOTOS` | `3` | Photos needed before a landmark shows up. |
 | `TZ` | `Etc/UTC` | Time zone for logs. |
-
-Personal choices, like whether the map shows cities or landmarks, are remembered per browser.
 
 ### API keys
 
@@ -76,7 +93,7 @@ An API key with **all permissions** works for everything. For a view-only key, g
 
 ## Album mode
 
-Set `PHOTOFIN_ALBUM_ID` to run Photofin as a site for a single album, for example a "Family" album shared with relatives. Each person still signs in with their own Immich account, and the album must be shared with them in Immich.
+Pick an album under **Settings → Album mode** (or set `PHOTOFIN_ALBUM_ID`) to run Photofin as a site for a single album, for example a "Family" album shared with relatives. Each person still signs in with their own Immich account, and the album must be shared with them in Immich.
 
 In album mode:
 
