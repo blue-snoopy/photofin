@@ -983,13 +983,63 @@ async def name_album(aid: str, request: Request):
         return JSONResponse({"error": "Immich session expired"}, 401)
     if res.status_code != 200:
         msg = res.json().get("message", res.text) if res.headers.get("content-type", "").startswith("application/json") else res.text
-        if res.status_code == 403:
+        if res.status_code == 403 or "album.update" in str(msg):
             msg = "Only the album's owner (or an editor) can rename it."
         return JSONResponse({"error": msg}, res.status_code)
     if ALBUM_MODE:
         _IDX.pop(_owner_key(sess), None)  # names are cached in the album index
         return _sub_view(res.json())
     return res.json()
+
+
+@r.post("/api/albums/{aid}/cover")
+async def album_cover(aid: str, request: Request):
+    """Set an album's cover photo (albumThumbnailAssetId only). The photo must be in the album."""
+    sess = get_session(request)
+    if not sess:
+        return JSONResponse({"error": "not signed in"}, 401)
+    if not re.fullmatch(UUID, aid):
+        return JSONResponse({"error": "bad album id"}, 400)
+    aid = aid.lower()
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"error": "bad request"}, 400)
+    asset = body.get("assetId") if isinstance(body, dict) else None
+    if not isinstance(asset, str) or not re.fullmatch(UUID, asset):
+        return JSONResponse({"error": "bad photo id"}, 400)
+    asset = asset.lower()
+    try:
+        if ALBUM_MODE:
+            idx = await album_index(sess)
+            if aid != ALBUM_ID and aid not in idx["subs"]:
+                return JSONResponse({"error": "not found"}, 404)
+        # Immich accepts any asset here, so check membership ourselves.
+        chk = await client.post(f"{IMMICH_URL}/api/search/metadata", headers=auth_headers(sess),
+                                json={"albumIds": [aid], "id": asset, "size": 1})
+        if chk.status_code == 401:
+            drop_session(sess["id"])
+            return JSONResponse({"error": "Immich session expired"}, 401)
+        items = chk.json().get("assets", {}).get("items", []) if chk.status_code == 200 else []
+        if not any(i.get("id") == asset for i in items):
+            return JSONResponse({"error": "That photo isn't in this album."}, 400)
+        res = await client.patch(f"{IMMICH_URL}/api/albums/{aid}", headers=auth_headers(sess),
+                                 json={"albumThumbnailAssetId": asset})
+    except AlbumUnavailable:
+        return JSONResponse({"error": "This album isn't available to your account."}, 403)
+    except httpx.HTTPError as e:
+        return JSONResponse({"error": f"Can't reach Immich: {e.__class__.__name__}"}, 502)
+    if res.status_code == 401:
+        drop_session(sess["id"])
+        return JSONResponse({"error": "Immich session expired"}, 401)
+    if res.status_code != 200:
+        msg = res.json().get("message", res.text) if res.headers.get("content-type", "").startswith("application/json") else res.text
+        if res.status_code == 403 or "album.update" in str(msg):
+            msg = "Only the album's owner (or an editor) can change its cover."
+        return JSONResponse({"error": msg}, res.status_code)
+    if ALBUM_MODE:
+        _IDX.pop(_owner_key(sess), None)
+    return {"ok": True, "albumThumbnailAssetId": res.json().get("albumThumbnailAssetId")}
 
 
 # ---------------------------------------------------------------- landmarks

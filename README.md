@@ -4,7 +4,7 @@
 
 **Your Immich library with a Jellyfin look.**
 
-Photofin is a web front end for [Immich](https://immich.app). It shows your photos and videos the way Jellyfin shows movies: dark theme, big backdrops, poster rows and a full-screen viewer. Immich stays in charge of your library. Photofin only reads from it, apart from naming people and albums (see [What Photofin can change](#what-photofin-can-change)).
+Photofin is a web front end for [Immich](https://immich.app). It shows your photos and videos the way Jellyfin shows movies: dark theme, big backdrops, poster rows and a full-screen viewer. Immich stays in charge of your library. Photofin only reads from it, apart from naming people, renaming albums and picking album covers (see [What Photofin can change](#what-photofin-can-change)).
 
 ![Home](docs/home.png)
 
@@ -89,7 +89,7 @@ All optional. A setting given by an environment variable is locked in the Settin
 
 ### API keys
 
-An API key with **all permissions** works for everything. For a view-only key, give it at least `asset.read`, `asset.view`, `album.read`, `person.read`, `memory.read`, `map.read` and `face.read` (better portraits). Add `person.update` and `person.merge` to name and merge people, and `album.update` to rename albums.
+An API key with **all permissions** works for everything. For a view-only key, give it at least `asset.read`, `asset.view`, `album.read`, `person.read`, `memory.read`, `map.read` and `face.read` (better portraits). Add `person.update` and `person.merge` to name and merge people, and `album.update` to rename albums and change their covers.
 
 ## Album mode
 
@@ -112,11 +112,12 @@ In album mode:
 
 ## What Photofin can change
 
-Photofin is read-only, with three exceptions:
+Photofin is read-only, with four exceptions:
 
 - **Naming a person** (`PUT /people/{id}`).
 - **Merging people** (`POST /people/{id}/merge`).
 - **Renaming an album** (`PATCH /albums/{id}`, only the album name). Immich only allows this for the album's owner or an editor.
+- **Setting an album's cover photo** (`PATCH /albums/{id}`, only the cover). Open a photo from the album and use the picture button in the viewer. Same rule: owner or editor, and the photo must be in that album.
 
 Nothing else can be written, moved or deleted. The browser never talks to Immich directly. Every request goes through Photofin's server, which only forwards an allowlist of read requests. Your Immich token stays on the server; the browser only gets a session cookie.
 

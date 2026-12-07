@@ -193,8 +193,9 @@ function tile(it, onclick) {
 }
 
 // Infinite photo grid. fetchPage(page) -> {items, next}
-function photoGrid(fetchPage, { onFirst } = {}) {
+function photoGrid(fetchPage, { onFirst, viewerOpts } = {}) {
   const wrap = h('<div><div class="photos"></div><div class="loadmore"></div></div>');
+  wrap.viewerOpts = viewerOpts;
   const grid = wrap.firstChild, more = wrap.lastChild;
   const items = [];
   let next = 1, busy = false, done = false, first = true;
@@ -206,7 +207,7 @@ function photoGrid(fetchPage, { onFirst } = {}) {
       const r = await fetchPage(next);
       const start = items.length;
       items.push(...r.items);
-      grid.append(...r.items.map((it, i) => tile(it, () => openViewer(items, start + i, { loadMore }))));
+      grid.append(...r.items.map((it, i) => tile(it, () => openViewer(items, start + i, { loadMore, ...viewerOpts?.() }))));
       next = r.next; if (!next) done = true;
       more.textContent = items.length ? '' : 'Nothing here yet.';
       if (first) { first = false; onFirst?.(r, items); }
@@ -262,7 +263,7 @@ const metaChip = t => t ? `<span class="chip">${esc(t)}</span>` : '';
 // play / shuffle helpers for detail pages
 function playActions(grid, randomFn) {
   return [
-    { label: 'Play', icon: 'play', primary: true, onclick: async () => { if (!grid.items.length) await grid.loadMore(); if (grid.items.length) openViewer(grid.items, 0, { loadMore: grid.loadMore, slideshow: true }); } },
+    { label: 'Play', icon: 'play', primary: true, onclick: async () => { if (!grid.items.length) await grid.loadMore(); if (grid.items.length) openViewer(grid.items, 0, { loadMore: grid.loadMore, slideshow: true, ...grid.viewerOpts?.() }); } },
     { label: 'Shuffle', icon: 'shuffle', onclick: async () => { const items = randomFn ? await randomFn() : shuffle(grid.items); if (items?.length) openViewer(items, 0, { slideshow: true }); } },
   ];
 }
@@ -462,7 +463,14 @@ async function pageAlbums() {
 async function pageAlbum([id]) {
   const a = await api(`albums/${id}`);
   const filters = { albumIds: [id], order: a.order || 'desc', visibility: undefined };
-  const grid = photoGrid(p => searchMeta(filters, p));
+  const me = CFG.user?.id;
+  // Immich 3.x has no album.ownerId; the owner is in albumUsers with role 'owner'.
+  const canEdit = me && (a.ownerId === me || a.albumUsers?.some(u => u.user?.id === me && (u.role === 'owner' || u.role === 'editor')));
+  const cover = canEdit && {
+    albumId: id, current: a.albumThumbnailAssetId,
+    onSet: aid => { a.albumThumbnailAssetId = aid; const po = $('.poster', el); if (po) po.style.backgroundImage = `url("${thumb(aid)}")`; setBackdrop($('.backdrop', el), thumb(aid, 'preview')); cache.albums = null; },
+  };
+  const grid = photoGrid(p => searchMeta(filters, p), { viewerOpts: () => cover ? { cover } : {} });
   const el = detailPage({
     backdrop: a.albumThumbnailAssetId && thumb(a.albumThumbnailAssetId, 'preview'),
     poster: a.albumThumbnailAssetId && thumb(a.albumThumbnailAssetId), title: a.albumName || 'Untitled',
@@ -471,9 +479,7 @@ async function pageAlbum([id]) {
     overview: a.description,
     actions: [...playActions(grid, randomOf({ albumIds: [id], visibility: undefined })), immichLink(`/albums/${id}`) && { label: 'Open in Immich', icon: 'external', href: immichLink(`/albums/${id}`), round: true }],
   });
-  const me = CFG.user?.id;
-  // Immich 3.x has no album.ownerId; the owner is in albumUsers with role 'owner'.
-  if (me && (a.ownerId === me || a.albumUsers?.some(u => u.user?.id === me && (u.role === 'owner' || u.role === 'editor')))) {
+  if (canEdit) {
     renameable($('.hero h1', el), () => a.albumName || '', async name => {
       const r = await fetch(`api/albums/${id}/name`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }) });
       const j = await r.json().catch(() => ({}));
@@ -1345,15 +1351,16 @@ async function pageJourney() {
 
 // ------------------------------------------------------------------ viewer
 const VIEW = { el: null };
-function openViewer(items, idx, { loadMore, slideshow = false } = {}) {
+function openViewer(items, idx, { loadMore, slideshow = false, cover = null } = {}) {
   if (VIEW.el) closeViewer(true);
-  Object.assign(VIEW, { items, idx, loadMore, playing: false, timer: null, info: getPref('viewerInfo', false), idleT: null });
+  Object.assign(VIEW, { items, idx, loadMore, cover, playing: false, timer: null, info: getPref('viewerInfo', false), idleT: null });
   const el = h(`<div class="viewer" role="dialog" aria-label="Photo viewer"><div class="stage">
       <div class="bar"><button class="iconbtn" data-a="close" aria-label="Close">${icon('back')}</button>
         <div class="title"><b></b><small></small></div><div class="spacer"></div>
         <button class="iconbtn hidden" data-a="live" title="Play live photo">${icon('live')}</button>
         <button class="iconbtn" data-a="play" title="Slideshow (space)">${icon('play')}</button>
         <button class="iconbtn" data-a="info" title="Info (i)">${icon('info')}</button>
+        ${cover ? `<button class="iconbtn" data-a="cover" title="Set as album cover">${icon('image')}</button>` : ''}
         <a class="iconbtn" data-a="dl" title="Download original" download>${icon('download')}</a>
         ${CFG.immichUrl ? `<a class="iconbtn" data-a="immich" title="Open in Immich" target="_blank" rel="noopener">${icon('external')}</a>` : ''}
         <button class="iconbtn" data-a="fs" title="Full screen (f)">${icon('fullscreen')}</button></div>
@@ -1375,6 +1382,7 @@ function openViewer(items, idx, { loadMore, slideshow = false } = {}) {
     else if (a === 'info') toggleInfo();
     else if (a === 'fs') toggleFs();
     else if (a === 'live') playLive();
+    else if (a === 'cover') setCover();
   });
   let tx = null, ty = null;
   const stage = $('.stage', el);
@@ -1390,6 +1398,15 @@ function openViewer(items, idx, { loadMore, slideshow = false } = {}) {
   if (VIEW.info) toggleInfo(true);
   show();
   if (slideshow) togglePlay(true);
+}
+async function setCover() {
+  const it = VIEW.items[VIEW.idx], c = VIEW.cover;
+  if (!it || !c || it.id === c.current) { if (it && c) toast('This is already the album cover'); return; }
+  try {
+    await sendJSON('POST', `api/albums/${c.albumId}/cover`, { assetId: it.id });
+    c.current = it.id; c.onSet?.(it.id); toast('Album cover updated');
+    $('[data-a=cover]', VIEW.el)?.classList.add('on');
+  } catch (e) { toast(`Couldn't change the cover: ${e.message}`); }
 }
 function wake() {
   if (!VIEW.el) return;
@@ -1427,6 +1444,7 @@ function show() {
   $('[data-a=dl]', el).href = `${API}assets/${it.id}/original`;
   const im = $('[data-a=immich]', el); if (im) im.href = immichLink(`/photos/${it.id}`);
   $('[data-a=live]', el).classList.toggle('hidden', !it.live);
+  $('[data-a=cover]', el)?.classList.toggle('on', it.id === VIEW.cover?.current);
   const media = $('.media', el);
   let node;
   if (it.type === 'VIDEO') {
@@ -1537,7 +1555,7 @@ function showLogin(useKey = false) {
     <div class="err"></div>
     <button class="btn primary" type="submit">Sign in</button>
     <a class="switch" href="javascript:void 0">${useKey ? 'Use email and password instead' : 'Use an API key instead'}</a>
-    <p class="note">Photofin never changes or deletes your photos. It can only rename people and albums.</p></form></div>`;
+    <p class="note">Photofin never changes or deletes your photos. It can only rename people and albums and change album covers.</p></form></div>`;
   const f = $('form', app);
   $('.switch', f).onclick = () => showLogin(!useKey);
   f.onsubmit = async e => {
