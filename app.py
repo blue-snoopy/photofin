@@ -24,7 +24,7 @@ from fastapi import APIRouter, FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 DATA = os.environ.get("PHOTOFIN_DATA", "/config")
 _base = os.environ.get("PHOTOFIN_URL_BASE", "").strip("/")
